@@ -1,5 +1,5 @@
 /* 京都・奈良・丹後行程：App Shell、圖片與已瀏覽內容離線快取 */
-const CACHE_VERSION='kyoto-trip-v111';
+const CACHE_VERSION='kyoto-trip-v112';
 const SHELL_CACHE=`kyoto-shell-${CACHE_VERSION}`;
 const RUNTIME_CACHE=`kyoto-runtime-${CACHE_VERSION}`;
 /* 圖片快取獨立於版本：更新網站不會清掉已下載的圖片，也不必重新下載 */
@@ -74,16 +74,17 @@ self.addEventListener('fetch',event=>{
   }
 
   if(url.origin===self.location.origin&&/\.(webp|png|jpe?g|gif|svg|ico)$/i.test(url.pathname)){
-    event.respondWith(caches.match(req).then(c=>c||fetch(req).then(res=>{if(res.ok)caches.open(SHELL_CACHE).then(x=>x.put(req,res.clone()));return res;})));
+    event.respondWith(caches.match(req).then(c=>c||fetch(req).then(res=>{if(res.ok){const copy=res.clone();caches.open(SHELL_CACHE).then(x=>x.put(req,copy));}return res;}).catch(async()=>await caches.match(req,{ignoreSearch:true})||Response.error())));
     return;
   }
 
   if(url.origin===self.location.origin){
     /* 程式碼與版面：先連網取最新版，離線才用快取 */
+    /* clone 要在回傳前同步做；離線時先找同一個網址，再忽略 ?v= 版本號找安裝時存的檔案 */
     event.respondWith(fetch(req,{cache:'no-store'}).then(res=>{
-      if(res.ok)caches.open(SHELL_CACHE).then(c=>c.put(req,res.clone()));
+      if(res.ok){const copy=res.clone();caches.open(SHELL_CACHE).then(c=>c.put(req,copy));}
       return res;
-    }).catch(()=>caches.match(req)));
+    }).catch(async()=>await caches.match(req)||await caches.match(req,{ignoreSearch:true})||Response.error()));
     return;
   }
 
@@ -97,6 +98,6 @@ self.addEventListener('fetch',event=>{
   }
 
   if(isStaticLib(url)){
-    event.respondWith(caches.match(req).then(cached=>cached||fetch(req).then(res=>{caches.open(RUNTIME_CACHE).then(c=>c.put(req,res.clone()));return res;})));
+    event.respondWith(caches.match(req).then(cached=>cached||fetch(req).then(res=>{const copy=res.clone();caches.open(RUNTIME_CACHE).then(c=>c.put(req,copy));return res;})));
   }
 });
