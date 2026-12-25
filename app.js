@@ -48,9 +48,9 @@ async function refreshAuthSession(){
   _refreshInFlight=(async()=>{
     try{
       const r=await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`,{method:'POST',headers:{apikey:SUPABASE_ANON_KEY,'Content-Type':'application/json'},body:JSON.stringify({refresh_token:rt})});
-      const data=await r.json();
+      const data=await r.json().catch(()=>({}));
       if(!r.ok){
-        const msg=data.error_description||data.msg||'';
+        const msg=data.error_description||data.msg||(r.status===402?'HTTP 402':data.message)||'';
         if(/already used|invalid refresh token/i.test(msg)){
           /* 「已經用掉了」通常代表別的分頁／背景任務剛好搶先換過。
              重新讀一次 localStorage（而不只是記憶體裡可能過期的物件），
@@ -115,7 +115,7 @@ async function submitFamilyGate(){
   try{
     if(!navigator.onLine)throw new Error('目前離線；若這台裝置曾登入，可使用下方離線查看。');
     const r=await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`,{method:'POST',headers:{apikey:SUPABASE_ANON_KEY,'Content-Type':'application/json'},body:JSON.stringify({email:(email?.value||'').trim(),password:input.value})});
-    const data=await r.json();if(!r.ok)throw new Error(data.error_description||data.msg||'Email 或密碼不正確');
+    const data=await r.json().catch(()=>({}));if(r.status===402||overQuota(data.message))throw new Error('Supabase 的免費額度用完了，雲端暫停中，不是密碼錯。額度會在下一個計費週期恢復。');if(!r.ok)throw new Error(data.error_description||data.msg||'Email 或密碼不正確');
     saveAuthSession(data);hideReloginBanner();unlockFamilySite();input.value='';
   }catch(e){ if(err) err.textContent=String(e.message||e); input.select(); }
   finally{ btn.disabled=false; }
@@ -137,7 +137,7 @@ async function initAuthGate(){
     catch(e){
       /* 只是網路不通（例如連上 Wi-Fi 但沒網路）時，不能把登入清掉，否則離線就進不去 */
       const msg=String(e&&e.message||e);
-      const netFail=e instanceof TypeError||/Failed to fetch|NetworkError|Load failed|network|timeout|Abort/i.test(msg);
+      const netFail=e instanceof TypeError||/Failed to fetch|NetworkError|Load failed|network|timeout|Abort/i.test(msg)||overQuota(msg);
       if(netFail&&trusted){unlockFamilySite({offline:true});return;}
       saveAuthSession(null);
       /* 登入過期：行程資料都還在這支手機上，先讓人照常看行程，頂端提示「重新登入」即可同步 */
@@ -206,7 +206,7 @@ document.addEventListener('DOMContentLoaded',()=>{
 
 /* ============ 家人共用同步（Supabase REST） ============
    不依賴外部 Supabase SDK 或 Realtime WebSocket，避免 CDN／WebSocket
-   在手機、公司或醫院網路被攔截。每 12 秒檢查一次家人更新。 */
+   在手機、公司或醫院網路被攔截。畫面開著時每 20 秒檢查一次家人更新。 */
 const SUPABASE_URL = "https://xkahhddatpoxuembeiwl.supabase.co";
 const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InhrYWhoZGRhdHBveHVlbWJlaXdsIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODQ0NDExNDksImV4cCI6MjEwMDAxNzE0OX0.Jdpxpz7rgyK_OikYkRrVQComDWZiaI4fgf5ZV_SdaII";
 
@@ -419,8 +419,10 @@ function reportUploadError(err){
   }
   alert('⚠️ '+msg+'\n'+String((err&&err.message)||err||''));
 }
+function overQuota(m){return /exceed_\w*quota|service for this project is restricted|HTTP 402/i.test(String(m&&m.message||m||''));}
 function friendlySyncError(e){
   const msg=String(e&&e.message||e||'未知錯誤');
+  if(overQuota(msg))return '雲端免費額度用完，暫停中';
   if(/Failed to fetch|NetworkError/i.test(msg)) return '無法連上雲端資料庫';
   if(/relation.*kyoto_sync.*does not exist|PGRST205/i.test(msg)) return '尚未建立 kyoto_sync 資料表';
   if(/row-level security|permission denied|42501/i.test(msg)) return 'Supabase 權限尚未設定';
@@ -436,6 +438,14 @@ async function restGetRows(){
   const r=await fetch(`${SUPABASE_URL}/rest/v1/kyoto_sync?select=key,value,updated_at`,{headers:syncHeaders(),cache:'no-store'});
   const text=await r.text(); if(!r.ok) throw new Error(text||`HTTP ${r.status}`); return text?JSON.parse(text):[];
 }
+/* 省流量：平常只問「哪幾類有更新」，有變動的才下載內容 */
+async function restGetChanged(){
+  await ensureAuthToken();
+  const get=async q=>{const r=await fetch(`${SUPABASE_URL}/rest/v1/kyoto_sync?${q}`,{headers:syncHeaders(),cache:'no-store'});const t=await r.text();if(!r.ok)throw new Error(t||`HTTP ${r.status}`);return t?JSON.parse(t):[];};
+  const meta=getSyncMeta(),newer=(at,than)=>!than||Date.parse(at)>Date.parse(than);
+  const keys=(await get('select=key,updated_at')).filter(r=>newer(r.updated_at,meta[r.key])&&newer(r.updated_at,deferredRemoteRows.get(r.key)?.updated_at)&&!Object.prototype.hasOwnProperty.call(cloudSync.pending,r.key)).map(r=>r.key);
+  return keys.length?get(`select=key,value,updated_at&key=in.(${keys.map(k=>encodeURIComponent(`"${k}"`)).join(',')})`):[];
+}
 async function restGetRow(key){
   await ensureAuthToken();
   const r=await fetch(`${SUPABASE_URL}/rest/v1/kyoto_sync?key=eq.${encodeURIComponent(key)}&select=key,value,updated_at`,{headers:syncHeaders(),cache:'no-store'});
@@ -449,7 +459,7 @@ async function restGetRow(key){
    舊的 updatedAt 參數仍接受，但只作為找不到觸發器時的備援，不影響有安裝 SUPABASE_SETUP.sql 的家人。 */
 async function restUpsert(key,valueObj,updatedAt){
   await ensureAuthToken();
-  const r=await fetch(`${SUPABASE_URL}/rest/v1/kyoto_sync?on_conflict=key`,{method:'POST',headers:syncHeaders({'Prefer':'resolution=merge-duplicates,return=representation'}),body:JSON.stringify({key,value:JSON.stringify(valueObj),updated_at:updatedAt||new Date().toISOString()})});
+  const r=await fetch(`${SUPABASE_URL}/rest/v1/kyoto_sync?on_conflict=key&select=key,updated_at`,{method:'POST',headers:syncHeaders({'Prefer':'resolution=merge-duplicates,return=representation'}),body:JSON.stringify({key,value:JSON.stringify(valueObj),updated_at:updatedAt||new Date().toISOString()})});
   const text=await r.text(); if(!r.ok) throw new Error(text||`HTTP ${r.status}`);
   const rows=text?JSON.parse(text):[];
   return rows[0]?.updated_at || updatedAt || new Date().toISOString();
@@ -460,7 +470,7 @@ async function initCloudSync(){
     cloudSync.enabled=true;
     await reconcileInitialCloudData();
     cloudSync.ready=true; cloudSync.lastError=null; updateSyncStatus();
-    clearInterval(cloudSync.pollTimer); cloudSync.pollTimer=setInterval(pollCloudChanges,12000);
+    clearInterval(cloudSync.pollTimer); cloudSync.pollTimer=setInterval(pollCloudChanges,20000);
   }catch(e){cloudSync.enabled=false;cloudSync.lastError=e;console.error('家人同步初始化失敗：',e);updateSyncStatus(e);throw e;}
 }
 /* 開啟網站時的第一次對帳。
@@ -495,14 +505,19 @@ async function reconcileInitialCloudData(){
     cloudSync.applyingRemote=true;
     try{ replaceLocalJson(key,merged); applyStoreUpdate(key,JSON.stringify(merged)); }
     finally{ cloudSync.applyingRemote=false; }
-    const serverTime=await restUpsert(key,merged);
-    setSyncMeta(key,serverTime);setSyncBase(key,merged);
+    try{
+      /* 和雲端一樣就不用再寫一次，否則每次開網站都會害家人的手機全部重新下載 */
+      if(remote&&remoteValue!=null&&stableStr(merged)===stableStr(JSON.parse(remote.value))){setSyncMeta(key,remote.updated_at);setSyncBase(key,merged);continue;}
+      const serverTime=await restUpsert(key,merged);
+      setSyncMeta(key,serverTime);setSyncBase(key,merged);
+    }catch(e){console.warn("初次同步寫入失敗",key,e);throw e;}
   }
 }
 
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&cloudSync.ready)pollCloudChanges();});
 async function pollCloudChanges(){
-  if(!navigator.onLine||cloudSync.applyingRemote)return;
-  try{const rows=await restGetRows();rows.forEach(applyRemoteRow);cloudSync.lastError=null;cloudSync.lastOk=Date.now();updateSyncStatus();}
+  if(!navigator.onLine||cloudSync.applyingRemote||document.hidden)return; /* 畫面沒開著就不查 */
+  try{const rows=await restGetChanged();rows.forEach(r=>applyRemoteRow(r));cloudSync.lastError=null;cloudSync.lastOk=Date.now();updateSyncStatus();}
   catch(e){cloudSync.lastError=e;updateSyncStatus(e);}
 }
 
@@ -3871,7 +3886,7 @@ const TENKI_LINKS={
 /* =====================================================================
    v48：收藏／預約狀態／提醒、自駕即時路況、版本與同步比對
    ===================================================================== */
-const APP_VERSION='v112-2026-12-25';
+const APP_VERSION='v113-2026-12-25';
 
 /* ---------- 收藏 ★／預約狀態／提醒 ---------- */
 let marksStore=(()=>{try{const v=JSON.parse(localStorage.getItem('kyoto_marks'));return v&&typeof v==='object'&&!Array.isArray(v)?v:{};}catch(e){return {};}})();
